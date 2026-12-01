@@ -62,7 +62,7 @@ jobs:
 
     - name: Install Kustomize
       run: |
-        curl -sSfLo kustomize.tar.gz https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${{ inputs.kustomize-version }}/kustomize_v${{ inputs.kustomize-version }}_linux_amd64.tar.gz
+        curl -sSfL --retry 5 --retry-all-errors -o kustomize.tar.gz https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${{ inputs.kustomize-version }}/kustomize_v${{ inputs.kustomize-version }}_linux_amd64.tar.gz
         tar -xvzf kustomize.tar.gz
         rm kustomize.tar.gz
         chmod u+x ./kustomize
