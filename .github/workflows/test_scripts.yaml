@@ -1,0 +1,26 @@
+name: "Test scripts"
+
+# Unit tests of the scripts that the reusable workflows run (scripts/, tests/).
+on:
+  pull_request:
+    paths: ["scripts/**", "tests/**", "ai-review/**", ".github/workflows/test_scripts.yaml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # The runner's python3, as in review_risk.yaml: the scripts use only the standard library.
+      - name: Run the tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pytest==9.2.0
+          "$RUNNER_TEMP/venv/bin/python" -m pytest tests

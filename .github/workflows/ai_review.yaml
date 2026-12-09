@@ -1,0 +1,276 @@
+name: "AI review"
+
+# Runs the team's code-review skill with OpenCode on one PR of the caller repo and posts the findings as
+# one COMMENT review. It never approves. The risk tier from scripts/review_risk.py, with the caller's
+# rules, selects the pipeline. ai-review/README.md describes the files and the caller workflow.
+#
+# Call it from a workflow with these events:
+# - `pull_request` `labeled`: reviews when the label is "ai-review";
+# - `workflow_dispatch` with the inputs `pr` and `post`, passed on to this workflow: posts only when
+#   `post` is set.
+# The caller grants the job `contents: read` and `pull-requests: write`.
+# The caller repo owns its rules file, its review extension and its instruction files. All are read from
+# its default branch, so a PR cannot change how it is reviewed.
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: "PR number, for a workflow_dispatch run"
+        required: false
+        type: string
+      post:
+        description: "Post the review on the PR, for a workflow_dispatch run"
+        required: false
+        type: boolean
+        default: false
+      rules-path:
+        description: "Path of the risk rules file in the caller repo"
+        required: false
+        type: string
+        default: "scripts/review_risk_rules.toml"
+      repo-rules-path:
+        description: "Path in the caller repo of extra rules for the CI prompt, one '- ' line each. The file is optional."
+        required: false
+        type: string
+        default: ".github/ai-review/repo-rules.md"
+      install-script-path:
+        description: "Path in the caller repo of a bash script that installs the third-party packages for the review to read"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      OPENROUTER_API_KEY:
+        description: "Key for the review models"
+        required: false
+      MARKETPLACE_SSH_KEY:
+        description: "Private half of a read-only deploy key on granular-energy/claude-marketplace"
+        required: false
+
+permissions: {}
+
+defaults:
+  run:
+    # Without an explicit shell, GitHub runs `bash -e` with no pipefail.
+    shell: bash
+
+env:
+  REVIEW_MODEL: openrouter/openai/gpt-6.1-sol
+
+jobs:
+  # The code goes to the model only in this job, which has a read-only token. No step here can write to
+  # the repository or the PR.
+  review:
+    name: Review
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.label.name == 'ai-review' && github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # On the job, not the workflow: a run that this job skips (any other label) cancels no review.
+    concurrency:
+      group: ai-review-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.pr.outputs.number }}
+      sha: ${{ steps.pr.outputs.head_sha }}
+      tier: ${{ steps.rate.outputs.tier }}
+    steps:
+      - name: Find the PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        run: |
+          gh pr view "$PR" -R "$REPO" --json number,headRefOid,baseRefOid,isCrossRepository \
+            --jq '"number=\(.number)\nhead_sha=\(.headRefOid)\nbase_sha=\(.baseRefOid)\nfork=\(.isCrossRepository)"' >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+      - name: Stop on a fork PR
+        if: ${{ steps.pr.outputs.fork == 'true' }}
+        run: exit 1
+
+      # The rater, the prompts and the OpenCode config come from the main branch of this repository, never
+      # from the PR. They are copied out of the workspace before the PR is checked out.
+      - uses: actions/checkout@v6
+        with:
+          repository: granular-energy/workflows
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            ai-review
+
+      # The agents may read the caller repo with `gh api`, and no other repository.
+      - name: Keep the review files
+        run: |
+          mkdir -p "$RUNNER_TEMP/trusted"
+          cp scripts/review_risk.py scripts/ai_review.py ai-review/prompt.md ai-review/agents-low.md \
+            ai-review/agents-standard.md "$RUNNER_TEMP/trusted/"
+          envsubst '$GITHUB_REPOSITORY' < ai-review/opencode.json > "$RUNNER_TEMP/trusted/opencode.json"
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.pr.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The PR's own copy of the rules or the prompt rules is used only while the default branch has no
+      # copy. The install script runs, so it comes from the default branch or not at all.
+      # The review extension and every AGENTS.md of the default branch replace the PR's copies, so the
+      # skill reads the instructions that are in force. The prompt tells it to ignore every CLAUDE.md.
+      - name: Take the caller's review files from its default branch
+        env:
+          MAIN: origin/${{ github.event.repository.default_branch }}
+          RULES_PATH: ${{ inputs.rules-path }}
+          REPO_RULES_PATH: ${{ inputs.repo-rules-path }}
+          INSTALL_SCRIPT_PATH: ${{ inputs.install-script-path }}
+        run: |
+          trusted="$RUNNER_TEMP/trusted"
+          git show "$MAIN:$RULES_PATH" > "$trusted/review_risk_rules.toml" 2>/dev/null || cp "$RULES_PATH" "$trusted/review_risk_rules.toml"
+          git show "$MAIN:$REPO_RULES_PATH" > "$trusted/repo-rules.md" 2>/dev/null \
+            || cp "$REPO_RULES_PATH" "$trusted/repo-rules.md" 2>/dev/null || : > "$trusted/repo-rules.md"
+          if [ -n "$INSTALL_SCRIPT_PATH" ]; then
+            git show "$MAIN:$INSTALL_SCRIPT_PATH" > "$trusted/install.sh" 2>/dev/null || rm -f "$trusted/install.sh"
+          fi
+          git ls-tree -r --name-only "$MAIN" \
+            | { grep -E '(^|/)AGENTS\.md$|^\.claude/skill-extensions/code-review\.md$' || true; } \
+            | while IFS= read -r f; do
+                mkdir -p "$(dirname "$f")"
+                git show "$MAIN:$f" > "$f"
+              done
+
+      - name: Rate the PR
+        id: rate
+        env:
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          tier="$(python3 "$RUNNER_TEMP/trusted/review_risk.py" --git "$BASE_SHA" "$HEAD_SHA" | jq -r .tier)"
+          echo "tier=$tier" >> "$GITHUB_OUTPUT"
+
+      - name: Check the marketplace key
+        env:
+          MARKETPLACE_SSH_KEY: ${{ secrets.MARKETPLACE_SSH_KEY }}
+        run: |
+          if [ -z "$MARKETPLACE_SSH_KEY" ]; then
+            echo "No MARKETPLACE_SSH_KEY secret: it reads the review skill from granular-energy/claude-marketplace"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v6
+        with:
+          repository: granular-energy/claude-marketplace
+          ssh-key: ${{ secrets.MARKETPLACE_SSH_KEY }}
+          path: .ai-review/marketplace
+          persist-credentials: false
+          sparse-checkout: plugins/granular-dev/skills/code-review
+
+      - name: Put the skill where the prompt reads it
+        run: |
+          mkdir -p .ai-review/skill
+          mv .ai-review/marketplace/plugins/granular-dev/skills/code-review/* .ai-review/skill/
+          rm -rf .ai-review/marketplace
+          test -f .ai-review/skill/SKILL.md
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # The validator reads the source of the third-party packages. The review runs without them when
+      # the caller has no script or the script fails.
+      - name: Install the third-party packages
+        if: ${{ inputs.install-script-path != '' }}
+        continue-on-error: true
+        run: |
+          [ -s "$RUNNER_TEMP/trusted/install.sh" ] || { echo "No install script on the default branch"; exit 1; }
+          bash -eo pipefail "$RUNNER_TEMP/trusted/install.sh"
+
+      - name: Review
+        id: review
+        continue-on-error: true
+        timeout-minutes: 45
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_CONFIG: ${{ runner.temp }}/trusted/opencode.json
+          OPENCODE_DISABLE_AUTOUPDATE: "1"
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          TIER: ${{ steps.rate.outputs.tier }}
+        run: |
+          if [ -z "$OPENROUTER_API_KEY" ]; then echo "No OPENROUTER_API_KEY secret"; exit 1; fi
+          npm install --global --silent opencode-ai@1.19.4
+          rules="$RUNNER_TEMP/trusted/agents-standard.md"
+          if [ "$TIER" = Low ]; then rules="$RUNNER_TEMP/trusted/agents-low.md"; fi
+          export AGENT_RULES="$(cat "$rules")"
+          export REPO_RULES="$(cat "$RUNNER_TEMP/trusted/repo-rules.md")"
+          # A failed usage request leaves the cost unknown and does not stop the review.
+          usage() { curl -s https://openrouter.ai/api/v1/key -H "Authorization: Bearer $OPENROUTER_API_KEY" | jq -r .data.usage || true; }
+          before="$(usage)"
+          opencode run --pure -m "$REVIEW_MODEL" --format json \
+            "$(envsubst '$PR_URL $HEAD_SHA $AGENT_RULES $REPO_RULES' < "$RUNNER_TEMP/trusted/prompt.md")" \
+            < /dev/null > "$RUNNER_TEMP/stream.jsonl"
+          # The key's usage moves with every run that shares the key, so the cost is an upper bound.
+          echo "cost=$(echo "$(usage) - $before" | bc -l 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+
+      # A failed, stopped or unreadable review gives a "not available" result, never a guess.
+      - name: Read the findings
+        if: ${{ always() && steps.rate.outputs.tier != '' }}
+        env:
+          TIER: ${{ steps.rate.outputs.tier }}
+          COST: ${{ steps.review.outputs.cost }}
+        run: |
+          python3 "$RUNNER_TEMP/trusted/ai_review.py" extract "$RUNNER_TEMP/stream.jsonl" > "$RUNNER_TEMP/result.json"
+          jq -r --arg tier "$TIER" --arg cost "${COST:-unknown}" \
+            '"### AI review", "", "- Lead model: \(env.REVIEW_MODEL)", "- Risk tier: \($tier)", "- Status: \(.status)\(if .reason then " (\(.reason))" else "" end)",
+             "- Findings: \(.findings | length)", "- Cost (USD, upper bound): \($cost)"' \
+            "$RUNNER_TEMP/result.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.rate.outputs.tier != '' }}
+        with:
+          name: ai-review
+          path: ${{ runner.temp }}/result.json
+
+  # Holds the write token, never sees the OpenRouter secret and never runs the PR's code.
+  post:
+    name: Post
+    needs: review
+    if: ${{ always() && needs.review.result != 'cancelled' && needs.review.outputs.tier != '' && (github.event_name == 'pull_request' || inputs.post) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # The poster comes from the main branch of this repository, so the PR cannot change what is posted.
+      - uses: actions/checkout@v6
+        with:
+          repository: granular-energy/workflows
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            ai-review
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ai-review
+          path: ${{ runner.temp }}
+
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.review.outputs.pr }}
+          SHA: ${{ needs.review.outputs.sha }}
+          TIER: ${{ needs.review.outputs.tier }}
+        run: |
+          python3 scripts/ai_review.py post "$RUNNER_TEMP/result.json" --repo "$REPO" --pr "$PR" --sha "$SHA" --tier "$TIER"

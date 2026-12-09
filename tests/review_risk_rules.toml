@@ -1,0 +1,40 @@
+# Rules for tests/test_review_risk.py: one group for each kind of rule. Each caller repo has its own rules file.
+
+APP = "src/app"
+
+generated = ["package.lock", "openapi/*.json"]
+
+not_production = ["tests/**", "*.md", "scripts/**", ".github/**", "rules/*.test.rego"]
+
+[always_high_any]
+ci_workflow = [".github/workflows/**"]
+risk_rules = ["scripts/review_risk*"]
+
+[size]
+high_production_lines = 1000
+high_files = 50
+sensitive_high_lines = 100
+sensitive_high_layers = 3
+
+[always_high]
+auth = ["{app}/auth/**"]
+billing = ["**/*billing*"]
+
+[always_high_except]
+auth = ["{app}/auth/messages.py"]
+
+[high_if_deletions]
+policy_edit = ["rules/*.rego"]
+
+[sensitive]
+orders = ["{app}/domain/orders/**"]
+other_auth = ["{app}/auth/**"]
+policies = ["rules/*.rego"]
+
+[medium_any]
+dependencies = ["package.json", "package.lock"]
+
+[layers]
+api = ["{app}/api/**"]
+domain = ["{app}/domain/**"]
+data = ["{app}/data/**", "**/*.sql"]

@@ -1,0 +1,3 @@
+- For the three agents in step 1 (pre-check, CLAUDE.md file list, PR summary), use the subagent named "light".
+- In step 2, launch 1 agent in place of the core agents and the extension's specialists; use the default subagent. It does the work of the CLAUDE.md compliance agent, the bug agent and every specialist that runs, in one pass. Give it the full instructions of the agents it replaces.
+- In step 3, launch exactly one validation agent for all issues from step 2; use the default subagent. Skip step 3 if there are no issues.
