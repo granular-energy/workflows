@@ -62,8 +62,10 @@ jobs:
           # "invalid token without access controls" after GitHub retired the
           # legacy (v1) cache service. The v3/v6 bump above speaks the new cache
           # API, so the cache works again.
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # One scope per image: callers that build two images in one run (app and
+          # storybook) otherwise share the default scope and overwrite each other's cache.
+          cache-from: type=gha,scope=${{ inputs.image_name }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.image_name }}
           build-args: ${{ inputs.build_args }}
           secrets: |
             gh_pat=${{ secrets.gh_pat }}
