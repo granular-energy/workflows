@@ -14,8 +14,8 @@ The scripts (`scripts/`), the CI prompt and the OpenCode config (this directory)
 | Risk rules | `scripts/review_risk_rules.toml` | Path globs and size limits for the floor tier. `tests/review_risk_rules.toml` shows every kind of rule. |
 | Risk prompt | `scripts/review_risk_prompt.md` | Tells the model what the repository is and what is High. The model may raise the floor tier, never lower it. |
 | Review extension | `.claude/skill-extensions/code-review.md` | Repository context, bug hotspots, conventions and specialist agents for the skill. |
-| Instruction files | `.claude/CLAUDE.md` | Add others with `instruction-files`, for example `AGENTS.md`. |
-| Prompt rules (optional) | `.github/ai-review/repo-rules.md` | Extra lines for the CI prompt, one `- ` line each: where the instructions are, where the installed packages are. |
+| Instruction files | every `AGENTS.md` and `CLAUDE.md` | The skill finds them itself, at the root, in `.claude/` or next to the changed files. |
+| Prompt rules (optional) | `.github/ai-review/repo-rules.md` | Extra lines for the CI prompt, one `- ` line each, for example where the installed packages are. |
 | Install script (optional) | none | A bash script that installs the third-party packages for the validator to read. It must run no code from the PR. |
 
 All are read from the caller's default branch. The PR's own copy is used only while the default branch has none, except the install script, which never comes from the PR.
