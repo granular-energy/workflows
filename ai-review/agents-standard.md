@@ -1,0 +1,3 @@
+- For the three agents in step 1 (pre-check, CLAUDE.md file list, PR summary), use the subagent named "light".
+- In step 2, launch 2 agents in place of the core agents and the extension's specialists. Agent A does the work of the bug agent; use the subagent named "bug". Agent B does the work of the other core agents and every specialist that runs in one pass; use the default subagent. Give each agent the full instructions of the agents it replaces.
+- In step 3, launch exactly one validation agent for all issues from step 2; use the subagent named "deep". Give it every issue and ask for a verdict on each one. Skip step 3 if there are no issues.
