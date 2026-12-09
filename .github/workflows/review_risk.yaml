@@ -1,0 +1,176 @@
+name: "Review risk"
+
+# Rates a PR Low, Medium or High and sets one "risk: <tier>" label on it. No check fails on the tier.
+# - scripts/review_risk.py sets a floor tier from the changed paths and sizes, with the caller's rules.
+# - scripts/review_risk_raise.py lets a model raise the tier, never lower it, with the caller's prompt.
+# The caller repo owns the rules file and the prompt. Both are read from its default branch, so neither
+# the PR nor the branch it is stacked on can change what rates it.
+#
+# Call it from a `pull_request` workflow (opened, synchronize, reopened, ready_for_review). The caller:
+# - grants the job `contents: read`, `issues: write` and `pull-requests: write`;
+# - sets one workflow-level concurrency group per PR with cancel-in-progress, so a new push cancels both
+#   jobs of the older run and an older rating never overwrites a newer label.
+# Draft PRs are skipped.
+on:
+  workflow_call:
+    inputs:
+      rules-path:
+        description: "Path of the rules file in the caller repo"
+        required: false
+        type: string
+        default: "scripts/review_risk_rules.toml"
+      prompt-path:
+        description: "Path of the model prompt in the caller repo"
+        required: false
+        type: string
+        default: "scripts/review_risk_prompt.md"
+    secrets:
+      OPENROUTER_API_KEY:
+        description: "Key for the model step. Without it, the floor tier stands."
+        required: false
+    outputs:
+      tier:
+        description: "low, medium or high. Empty when the PR was not rated or the label could not be set."
+        value: ${{ jobs.label.outputs.tier }}
+
+permissions: {}
+
+defaults:
+  run:
+    # Without an explicit shell, GitHub runs `bash -e` with no pipefail.
+    shell: bash
+
+jobs:
+  # The diff goes to the model only in this job, which has a read-only token.
+  rate:
+    name: Rate
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      rating: ${{ steps.rate.outputs.rating }}
+    steps:
+      - name: Check the event
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "::error::Review risk needs a pull_request event, got $GITHUB_EVENT_NAME"
+          exit 1
+
+      # The rater comes from the main branch of this repository, never from the PR. It is copied out of
+      # the workspace before the PR is checked out.
+      - uses: actions/checkout@v6
+        with:
+          repository: granular-energy/workflows
+          ref: main
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Keep the rater
+        run: |
+          mkdir -p "$RUNNER_TEMP/rater"
+          cp scripts/review_risk.py scripts/review_risk_raise.py "$RUNNER_TEMP/rater/"
+
+      # No persisted credentials: the rating needs only local git.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The PR's own copy of the rules or the prompt is used only while the default branch has no copy.
+      # The raise step keeps the floor tier when the model is not available. If the step itself fails,
+      # the floor tier also stands, so the label is always set.
+      - name: Rate the PR
+        id: rate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RULES_REF: origin/${{ github.event.repository.default_branch }}
+          RULES_PATH: ${{ inputs.rules-path }}
+          PROMPT_PATH: ${{ inputs.prompt-path }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          rater="$RUNNER_TEMP/rater"
+          git show "$RULES_REF:$RULES_PATH" > "$rater/review_risk_rules.toml" 2>/dev/null || cp "$RULES_PATH" "$rater/review_risk_rules.toml"
+          git show "$RULES_REF:$PROMPT_PATH" > "$rater/review_risk_prompt.md" 2>/dev/null || cp "$PROMPT_PATH" "$rater/review_risk_prompt.md"
+          python3 "$rater/review_risk.py" --git "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/floor.json"
+          python3 "$rater/review_risk_raise.py" --floor "$RUNNER_TEMP/floor.json" \
+            --git "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/rating.json" || {
+            echo "::warning::The model step failed; the floor tier stands"
+            jq '. + {model_step: "not available", model_error: "the raise step failed"}' \
+              "$RUNNER_TEMP/floor.json" > "$RUNNER_TEMP/rating.json"
+          }
+          cat "$RUNNER_TEMP/rating.json"
+          echo "rating=$(jq -c . "$RUNNER_TEMP/rating.json")" >> "$GITHUB_OUTPUT"
+
+  # Holds the write token and never sees the secret or runs PR code. It runs only when the rate job
+  # succeeded, so a failed rating leaves the label of the last good rating in place.
+  label:
+    name: Label
+    needs: rate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    outputs:
+      tier: ${{ steps.label.outputs.tier }}
+    steps:
+      # The rating holds text from the diff and the model, so it reaches the shell through env only.
+      - name: Write the summary and the PR comment
+        env:
+          RATING: ${{ needs.rate.outputs.rating }}
+        run: |
+          [ -n "$RATING" ] || { echo "::error::The rate job gave no rating"; exit 1; }
+          printf '%s' "$RATING" > "$RUNNER_TEMP/rating.json"
+          jq -r '"### Review risk: \(.tier)",
+                 "",
+                 "- Rule: \(.rule)",
+                 "- Model step: \(.model_step)\(if .model_error then " (\(.model_error))" else "" end)",
+                 "- Evidence: \(if (.evidence // []) == [] then "none" else .evidence | join(" / ") end)",
+                 "- Areas: \(if .areas == [] then "none" else .areas | join(", ") end)",
+                 "- Example: \(.example // "none")",
+                 "- Production lines changed: \(.production_lines), files: \(.files), layers: \(if .layers == [] then "none" else .layers | join(", ") end)"' \
+            "$RUNNER_TEMP/rating.json" >> "$GITHUB_STEP_SUMMARY"
+          jq -r 'def first_three: if length > 3 then (.[:3] | join(", ")) + " and \(length - 3) more" else join(", ") end;
+                 "**Review risk: \(.tier)** (\(.rule))",
+                 "",
+                 (if .areas == [] then empty else "- Areas: \(.areas | first_three)" end),
+                 (if .example == null then empty else "- Example: `\(.example)`" end),
+                 (if (.evidence // []) == [] then empty else "- Evidence: `\(.evidence[0])`" end),
+                 "- \(.files) file\(if .files == 1 then "" else "s" end), \(.production_lines) production lines"' \
+            "$RUNNER_TEMP/rating.json" > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md"
+
+      # One comment, updated on each rating. The header keeps it apart from other sticky comments.
+      # A read-only token (Dependabot) cannot comment, so this step does not fail the job.
+      - name: Add the review risk PR comment
+        continue-on-error: true
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: review-risk
+          path: ${{ runner.temp }}/comment.md
+
+      # A Dependabot run gets a read-only token, so the label step warns instead of failing the job.
+      # The API creates a label that the repository does not have yet.
+      - name: Set the risk label
+        id: label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          tier="$(jq -r '.tier | ascii_downcase' "$RUNNER_TEMP/rating.json")"
+          case "$tier" in low | medium | high) ;; *) echo "::error::Unknown tier $tier"; exit 1 ;; esac
+          for other in low medium high; do
+            [ "$other" = "$tier" ] || gh api -X DELETE "repos/$REPO/issues/$PR/labels/risk:%20$other" >/dev/null 2>&1 || true
+          done
+          if gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=risk: $tier" >/dev/null; then
+            echo "tier=$tier" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not set the label risk: $tier"
+          fi
