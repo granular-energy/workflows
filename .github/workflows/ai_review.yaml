@@ -118,8 +118,8 @@ jobs:
 
       # The PR's own copy of the rules or the prompt rules is used only while the default branch has no
       # copy. The install script runs, so it comes from the default branch or not at all.
-      # The review extension and every AGENTS.md and CLAUDE.md of the default branch replace the PR's
-      # copies, wherever the repo keeps them, so the skill reads the instructions that are in force.
+      # The review extension and every AGENTS.md of the default branch replace the PR's copies, so the
+      # skill reads the instructions that are in force. The prompt tells it to ignore every CLAUDE.md.
       - name: Take the caller's review files from its default branch
         env:
           MAIN: origin/${{ github.event.repository.default_branch }}
@@ -135,7 +135,7 @@ jobs:
             git show "$MAIN:$INSTALL_SCRIPT_PATH" > "$trusted/install.sh" 2>/dev/null || rm -f "$trusted/install.sh"
           fi
           git ls-tree -r --name-only "$MAIN" \
-            | { grep -E '(^|/)(AGENTS|CLAUDE)\.md$|^\.claude/skill-extensions/code-review\.md$' || true; } \
+            | { grep -E '(^|/)AGENTS\.md$|^\.claude/skill-extensions/code-review\.md$' || true; } \
             | while IFS= read -r f; do
                 mkdir -p "$(dirname "$f")"
                 git show "$MAIN:$f" > "$f"

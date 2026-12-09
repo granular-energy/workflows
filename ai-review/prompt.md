@@ -5,6 +5,7 @@ This is a headless review in CI. These rules override the skill:
 - The skill is the team-wide review from the granular-energy/claude-marketplace repository, which CI copied into .ai-review/. That directory is not part of this repository: never review it and never report a finding on it.
 - Step 0 is already decided. The target is $PR_URL at $HEAD_SHA, in PR mode: do not look for the branch's pull request and skip the "is my PR" check. Run the full review whatever the size of the diff: ignore the light review thresholds.
 - The repository extension is .claude/skill-extensions/code-review.md in the current directory. Read it from disk; never fetch it with gh api. If it is missing, say so in the notes of your final message and review with the generic briefs.
+- The repository instructions are the AGENTS.md files only. Where the skill says CLAUDE.md, read AGENTS.md, and ignore every CLAUDE.md file.
 - In step 1, ignore the stop condition "you have already submitted a code review".
 $AGENT_RULES
 - Run at most 4 task agents at the same time. Launch validation agents in groups of at most 3.
